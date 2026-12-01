@@ -160,3 +160,27 @@ const idempotencyKeySchema = new Schema({
   createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 90 },
 });
 export const IdempotencyKey = mongoose.model("IdempotencyKey", idempotencyKeySchema);
+
+/**
+ * A rep asking the admin for stock. Fulfilling it issues the stock from the warehouse in the same
+ * transaction, so a request can never be marked done without the stock actually moving.
+ */
+const stockRequestSchema = new Schema({
+  clientId: { type: String, required: true },
+  repId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+  items: [{
+    productId: { type: Schema.Types.ObjectId, ref: "Product", required: true },
+    quantity: { type: Number, required: true, min: 1 },
+    /** Filled when the request is fulfilled; may differ from `quantity` if the admin changed it. */
+    issuedQuantity: { type: Number, min: 0 },
+  }],
+  note: { type: String, maxlength: 300 },
+  status: { type: String, enum: ["PENDING", "FULFILLED", "DECLINED", "WITHDRAWN"], default: "PENDING" },
+  handledBy: { type: Schema.Types.ObjectId, ref: "User" },
+  handledAt: Date,
+  responseNote: { type: String, maxlength: 300 },
+}, timestamps);
+stockRequestSchema.index({ clientId: 1 }, { unique: true });
+stockRequestSchema.index({ status: 1, createdAt: -1 });
+stockRequestSchema.index({ repId: 1, createdAt: -1 });
+export const StockRequest = mongoose.model("StockRequest", stockRequestSchema);

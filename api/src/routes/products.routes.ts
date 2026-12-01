@@ -1,7 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import { v2 as cloudinary } from "cloudinary";
-import { productSchema, statusSchema, updateProductSchema } from "@richbake/shared";
+import { productSchema, statusSchema, updateProductSchema, type StockAvailability } from "@richbake/shared";
 import { Product, RepStock } from "../models";
 import { auth, requireRole } from "../middleware/auth.middleware";
 import { env } from "../config/env";
@@ -40,6 +40,12 @@ function uploadImage(buffer: Buffer) {
     );
     stream.end(buffer);
   });
+}
+
+/** Warehouse stock as reps see it: a status, never the number. */
+export function warehouseAvailability(warehouseStock: number, lowStockThreshold: number): StockAvailability {
+  if (warehouseStock <= 0) return "out";
+  return warehouseStock <= lowStockThreshold ? "low" : "in_stock";
 }
 
 /** Multipart fields arrive as strings; JSON bodies keep their types. */
@@ -86,14 +92,22 @@ productsRouter.get("/", async (req, res) => {
   if (req.auth!.role !== "rep") return sendList(res, products, meta);
   const stock = await RepStock.find({ repId: req.auth!.id, productId: { $in: products.map((product) => product._id) } }).lean();
   const stockByProduct = new Map(stock.map((row) => [String(row.productId), row.quantity]));
-  // Warehouse levels are internal; reps get their own stock instead.
-  sendList(res, products.map(({ warehouseStock: _warehouse, imagePublicId: _publicId, ...product }) => ({ ...product, myStock: stockByProduct.get(String(product._id)) ?? 0 })), meta);
+  // Warehouse numbers are for the admin only. Reps get a status ("in_stock" / "low" / "out")
+  // for the warehouse, and the exact count of their own stock.
+  sendList(res, products.map(({ warehouseStock, imagePublicId: _publicId, ...product }) => ({
+    ...product,
+    availability: warehouseAvailability(warehouseStock, product.lowStockThreshold),
+    myStock: stockByProduct.get(String(product._id)) ?? 0,
+  })), meta);
 });
 
 productsRouter.get("/:id", async (req, res) => {
   const product = await Product.findOne({ _id: req.params.id, ...(req.auth!.role === "rep" ? { isActive: true } : {}) }).lean();
   if (!product) return sendError(res, 404, "PRODUCT_NOT_FOUND", "We couldn't find this product. Please refresh and try again.");
-  res.json(envelope(product));
+  if (req.auth!.role !== "rep") return res.json(envelope(product));
+  const { warehouseStock, imagePublicId: _publicId, ...visible } = product;
+  const mine = await RepStock.findOne({ repId: req.auth!.id, productId: product._id }).lean();
+  res.json(envelope({ ...visible, availability: warehouseAvailability(warehouseStock, product.lowStockThreshold), myStock: mine?.quantity ?? 0 }));
 });
 
 // Stock levels change only through /stock/* so every change has a movement record.

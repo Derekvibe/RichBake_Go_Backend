@@ -15,6 +15,8 @@ const PREFERENCE_BY_TYPE: Record<string, string> = {
   DAILY_SUMMARY: "dailySummary",
   NEW_ORDER: "newOrder",
   ACCOUNT_ALERT: "accountAlerts",
+  STOCK_REQUEST: "stockRequests",
+  STOCK_REQUEST_UPDATE: "stockRequests",
 };
 
 /** Notification types that are off unless the user opts in. */
@@ -22,6 +24,7 @@ const OPT_IN_TYPES = new Set(["NEW_ORDER"]);
 
 function linkFor(data: Record<string, unknown> | undefined) {
   if (data?.orderId) return { linkType: "order", linkId: String(data.orderId) };
+  if (data?.stockRequestId) return { linkType: "stockRequest", linkId: String(data.stockRequestId) };
   if (data?.productId) return { linkType: "product", linkId: String(data.productId) };
   if (data?.repId) return { linkType: "rep", linkId: String(data.repId) };
   return {};

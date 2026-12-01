@@ -9,6 +9,7 @@ import { productsRouter } from "./products.routes";
 import { receiptBooksRouter } from "./receipt-books.routes";
 import { reportsRouter } from "./reports.routes";
 import { stockRouter } from "./stock.routes";
+import { stockRequestsRouter } from "./stock-requests.routes";
 import { usersRouter } from "./users.routes";
 
 /** Version 1 of the API, mounted at /api/v1. */
@@ -26,6 +27,7 @@ apiRouter.use("/auth", authRouter);
 apiRouter.use("/users", usersRouter);
 apiRouter.use("/products", productsRouter);
 apiRouter.use("/stock", stockRouter);
+apiRouter.use("/stock-requests", stockRequestsRouter);
 apiRouter.use("/customers", customersRouter);
 apiRouter.use("/orders", ordersRouter);
 apiRouter.use("/receipt-books", receiptBooksRouter);

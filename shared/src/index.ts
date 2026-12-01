@@ -195,6 +195,30 @@ export const adjustStockSchema = z.object({
   return { clientId: value.clientId, reason: value.reason, items: items.map((item) => ({ ...item, repId: item.repId ?? value.repId })) };
 });
 
+/* ---------- Stock requests ---------- */
+
+/** How reps see warehouse stock: a status only, never the number (admins see numbers). */
+export const STOCK_AVAILABILITY = ["in_stock", "low", "out"] as const;
+export type StockAvailability = (typeof STOCK_AVAILABILITY)[number];
+
+const requestItemsSchema = z.array(stockItemSchema).min(1, "Choose at least one product and quantity.").max(50, "Please ask for at most 50 products at a time.");
+
+export const createStockRequestSchema = z.object({
+  clientId: clientIdSchema,
+  items: requestItemsSchema,
+  note: optionalText(300),
+}).strict();
+
+/** The admin may change the quantities before issuing; otherwise the requested ones are issued. */
+export const fulfilStockRequestSchema = z.object({
+  items: requestItemsSchema.optional(),
+  note: optionalText(300),
+}).strict();
+
+export const declineStockRequestSchema = z.object({
+  reason: z.string().trim().min(3, "Please give a short reason (at least 3 characters).").max(300, "Please keep the reason under 300 characters."),
+}).strict();
+
 /* ---------- Customers ---------- */
 
 export const customerSchema = z.object({
@@ -250,7 +274,7 @@ export const voidReceiptBookSchema = z.object({
 /* ---------- Notifications ---------- */
 
 export const NOTIFICATION_PREFERENCE_KEYS = [
-  "orderCancelled", "stockIssued", "lowStock", "receiptBookLow", "dailySummary", "newOrder", "accountAlerts",
+  "orderCancelled", "stockIssued", "lowStock", "receiptBookLow", "dailySummary", "newOrder", "accountAlerts", "stockRequests",
 ] as const;
 
 export const notificationPreferencesSchema = z.object(

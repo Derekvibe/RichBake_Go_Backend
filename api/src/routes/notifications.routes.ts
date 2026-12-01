@@ -15,6 +15,7 @@ const DEFAULT_PREFERENCES: Record<(typeof NOTIFICATION_PREFERENCE_KEYS)[number],
   dailySummary: true,
   newOrder: false,
   accountAlerts: true,
+  stockRequests: true,
 };
 
 async function preferencesFor(userId: string) {

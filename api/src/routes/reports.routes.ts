@@ -101,7 +101,7 @@ reportsRouter.get("/sales/me", requireRole("rep"), async (req, res) => {
 });
 
 reportsRouter.get("/sales/reps/:repId", requireRole("admin"), async (req, res) => {
-  if (!mongoose.isValidObjectId(String(req.params.repId))) return sendError(res, 400, "INVALID_ID", "Invalid rep id");
+  if (!mongoose.isValidObjectId(String(req.params.repId))) return sendError(res, 400, "INVALID_ID", "We couldn't find this sales rep. Please refresh and try again.");
   res.json(envelope(await buildSalesReport({ repId: toObjectId(String(req.params.repId)) }, req.query)));
 });
 
@@ -140,7 +140,7 @@ reportsRouter.get("/leaderboard/reps", requireRole("admin"), async (req, res) =>
 
 reportsRouter.get("/customers/top", async (req, res) => {
   const repIdQuery = queryString(req.query.repId);
-  if (req.auth!.role === "rep" && repIdQuery) return sendError(res, 403, "FORBIDDEN", "A rep cannot query another rep");
+  if (req.auth!.role === "rep" && repIdQuery) return sendError(res, 403, "FORBIDDEN", "You can only see your own sales information.");
   // Admins see all customers unless they filter by rep; reps only ever see their own.
   const filter = req.auth!.role === "admin" ? (repIdQuery ? { repId: repIdQuery } : {}) : { repId: req.auth!.id };
   const customers = await Customer.find({ ...filter, orderCount: { $gt: 0 } }).populate("repId", "name repCode").sort({ totalSpent: -1, _id: 1 }).limit(clampLimit(req.query.limit, 10)).lean();
@@ -163,7 +163,7 @@ reportsRouter.get("/customers/preferred-time", async (req, res) => {
   const repIdQuery = queryString(req.query.repId);
   const repId = req.auth!.role === "admin" && repIdQuery ? repIdQuery : req.auth!.id;
   const customerId = queryString(req.query.customerId);
-  if (!mongoose.isValidObjectId(repId) || (customerId && !mongoose.isValidObjectId(customerId))) return sendError(res, 400, "INVALID_ID", "Invalid id");
+  if (!mongoose.isValidObjectId(repId) || (customerId && !mongoose.isValidObjectId(customerId))) return sendError(res, 400, "INVALID_ID", "We couldn't find what you selected. Please refresh and try again.");
   const match: Record<string, unknown> = { repId: toObjectId(repId), status: "COMPLETED" };
   if (customerId) match.customerId = toObjectId(customerId);
   const from = queryString(req.query.from);

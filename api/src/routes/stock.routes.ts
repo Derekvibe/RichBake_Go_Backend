@@ -5,7 +5,10 @@ import { Product, RepStock, StockMovement, User } from "../models";
 import { auth, requireRole } from "../middleware/auth.middleware";
 import { pushHooks } from "../services/push.service";
 import { envelope, listMeta, queryDate, queryString, sendError, sendList, validateBody } from "../utils/http";
-import { ApiError, runTx } from "../utils/transactions";
+import { runIdempotentTx } from "../utils/idempotency";
+import { ApiError } from "../utils/transactions";
+
+const replayed = (res: import("express").Response, wasReplayed: boolean) => { if (wasReplayed) res.set("Idempotent-Replayed", "true"); };
 
 export const stockRouter = Router();
 stockRouter.use(auth);
@@ -21,15 +24,15 @@ function mergeItems(items: Item[]) {
 
 async function requireActiveRep(repId: string, session?: ClientSession) {
   const rep = await User.findOne({ _id: repId, role: "rep" }).session(session ?? null);
-  if (!rep) throw new ApiError(404, "USER_NOT_FOUND", "Rep not found");
-  if (!rep.isActive) throw new ApiError(422, "ACCOUNT_INACTIVE", "Rep account is inactive");
+  if (!rep) throw new ApiError(404, "USER_NOT_FOUND", "We couldn't find this sales rep. Please refresh and try again.");
+  if (!rep.isActive) throw new ApiError(422, "ACCOUNT_INACTIVE", "This sales rep's account is switched off. Switch it back on first.");
   return rep;
 }
 
 async function requireProduct(productId: string, session: ClientSession, mustBeActive = true) {
   const product = await Product.findById(productId).session(session);
-  if (!product) throw new ApiError(404, "PRODUCT_NOT_FOUND", "Product not found");
-  if (mustBeActive && !product.isActive) throw new ApiError(422, "PRODUCT_INACTIVE", `${product.name} is inactive`);
+  if (!product) throw new ApiError(404, "PRODUCT_NOT_FOUND", "We couldn't find this product. Please refresh and try again.");
+  if (mustBeActive && !product.isActive) throw new ApiError(422, "PRODUCT_INACTIVE", `${product.name} is switched off. Switch it back on in Products first.`);
   return product;
 }
 
@@ -107,7 +110,7 @@ stockRouter.get("/movements", requireRole("admin"), async (req, res) => {
 });
 
 stockRouter.post("/restock", requireRole("admin"), validateBody(restockSchema), async (req, res) => {
-  const movements = await runTx(async (session) => {
+  const { replayed: wasReplayed, result: movements } = await runIdempotentTx(req.body.clientId, req.auth!.id, "stock.restock", async (session) => {
     const created: Record<string, unknown>[] = [];
     for (const [productId, quantity] of mergeItems(req.body.items)) {
       await requireProduct(productId, session);
@@ -117,6 +120,7 @@ stockRouter.post("/restock", requireRole("admin"), validateBody(restockSchema), 
     await StockMovement.insertMany(created, { session });
     return created;
   });
+  replayed(res, wasReplayed);
   res.json(envelope({ movements }));
 });
 
@@ -124,18 +128,18 @@ stockRouter.post("/issue", requireRole("admin"), validateBody(issueStockSchema),
   const { repId, note } = req.body;
   await requireActiveRep(repId);
   const merged = mergeItems(req.body.items);
-  const result = await runTx(async (session) => {
+  const { replayed: wasReplayed, result } = await runIdempotentTx(req.body.clientId, req.auth!.id, "stock.issue", async (session) => {
     const short: Record<string, unknown>[] = [];
     for (const [productId, quantity] of merged) {
       const product = await requireProduct(productId, session);
       if (product.warehouseStock < quantity) short.push({ productId: product._id, name: product.name, requested: quantity, available: product.warehouseStock });
     }
-    if (short.length) throw new ApiError(422, "INSUFFICIENT_WAREHOUSE_STOCK", "Insufficient warehouse stock", short);
+    if (short.length) throw new ApiError(422, "INSUFFICIENT_WAREHOUSE_STOCK", "There isn't enough stock in the warehouse. Restock the warehouse first or issue fewer units.", short);
     const repStock: Item[] = [];
     const warehouse: { productId: string; warehouseStock: number }[] = [];
     for (const [productId, quantity] of merged) {
       const product = await Product.findOneAndUpdate({ _id: productId, warehouseStock: { $gte: quantity } }, { $inc: { warehouseStock: -quantity } }, { new: true, session });
-      if (!product) throw new ApiError(422, "INSUFFICIENT_WAREHOUSE_STOCK", "Insufficient warehouse stock");
+      if (!product) throw new ApiError(422, "INSUFFICIENT_WAREHOUSE_STOCK", "There isn't enough stock in the warehouse. Restock the warehouse first or issue fewer units.");
       const row = await RepStock.findOneAndUpdate({ repId, productId }, { $inc: { quantity } }, { upsert: true, new: true, session });
       await StockMovement.create([{ type: "ISSUE_TO_REP", productId, repId, quantity, performedBy: req.auth!.id, note }], { session });
       repStock.push({ productId, quantity: row.quantity });
@@ -143,7 +147,8 @@ stockRouter.post("/issue", requireRole("admin"), validateBody(issueStockSchema),
     }
     return { repStock, warehouse };
   });
-  await Promise.allSettled([
+  replayed(res, wasReplayed);
+  if (!wasReplayed) await Promise.allSettled([
     pushHooks.sendPush([repId], { type: "STOCK_ISSUED", title: "Stock issued", body: "Your stock allocation has been updated", data: { type: "STOCK_ISSUED", repId } }),
   ]);
   res.json(envelope(result));
@@ -151,35 +156,36 @@ stockRouter.post("/issue", requireRole("admin"), validateBody(issueStockSchema),
 
 stockRouter.post("/return", requireRole("admin"), validateBody(returnStockSchema), async (req, res) => {
   const { repId, note } = req.body;
-  if (!(await User.exists({ _id: repId, role: "rep" }))) return sendError(res, 404, "USER_NOT_FOUND", "Rep not found");
+  if (!(await User.exists({ _id: repId, role: "rep" }))) return sendError(res, 404, "USER_NOT_FOUND", "We couldn't find this sales rep. Please refresh and try again.");
   const merged = mergeItems(req.body.items);
-  const result = await runTx(async (session) => {
+  const { replayed: wasReplayed, result } = await runIdempotentTx(req.body.clientId, req.auth!.id, "stock.return", async (session) => {
     const repStock: Item[] = [];
     const warehouse: { productId: string; warehouseStock: number }[] = [];
     for (const [productId, quantity] of merged) {
       const row = await RepStock.findOneAndUpdate({ repId, productId, quantity: { $gte: quantity } }, { $inc: { quantity: -quantity } }, { new: true, session });
-      if (!row) throw new ApiError(422, "INSUFFICIENT_REP_STOCK", "Insufficient rep stock");
+      if (!row) throw new ApiError(422, "INSUFFICIENT_REP_STOCK", "The sales rep doesn't have that many units to return. Check their stock and try a smaller number.");
       const product = await Product.findOneAndUpdate({ _id: productId }, { $inc: { warehouseStock: quantity } }, { new: true, session });
-      if (!product) throw new ApiError(404, "PRODUCT_NOT_FOUND", "Product not found");
+      if (!product) throw new ApiError(404, "PRODUCT_NOT_FOUND", "We couldn't find this product. Please refresh and try again.");
       await StockMovement.create([{ type: "RETURN_TO_WAREHOUSE", productId, repId, quantity, performedBy: req.auth!.id, note }], { session });
       repStock.push({ productId, quantity: row.quantity });
       warehouse.push({ productId, warehouseStock: product.warehouseStock });
     }
     return { repStock, warehouse };
   });
+  replayed(res, wasReplayed);
   res.json(envelope(result));
 });
 
 stockRouter.post("/adjust", requireRole("admin"), validateBody(adjustStockSchema), async (req, res) => {
   const items: Array<Item & { repId?: string }> = req.body.items;
-  await runTx(async (session) => {
+  const { replayed: wasReplayed } = await runIdempotentTx(req.body.clientId, req.auth!.id, "stock.adjust", async (session) => {
     for (const item of items) {
       await requireProduct(item.productId, session, false);
       if (item.repId) {
-        if (!(await User.exists({ _id: item.repId, role: "rep" }).session(session))) throw new ApiError(404, "USER_NOT_FOUND", "Rep not found");
+        if (!(await User.exists({ _id: item.repId, role: "rep" }).session(session))) throw new ApiError(404, "USER_NOT_FOUND", "We couldn't find this sales rep. Please refresh and try again.");
         const row = await RepStock.findOne({ repId: item.repId, productId: item.productId }).session(session);
         const next = (row?.quantity ?? 0) + item.quantity;
-        if (next < 0) throw new ApiError(422, "INSUFFICIENT_STOCK", "Adjustment would make rep stock negative");
+        if (next < 0) throw new ApiError(422, "INSUFFICIENT_STOCK", "This would take the sales rep's stock below zero. Check their current count and try a smaller number.");
         await RepStock.updateOne({ repId: item.repId, productId: item.productId }, { $set: { quantity: next } }, { upsert: true, session });
       } else {
         const updated = await Product.updateOne(
@@ -187,10 +193,12 @@ stockRouter.post("/adjust", requireRole("admin"), validateBody(adjustStockSchema
           { $inc: { warehouseStock: item.quantity } },
           { session },
         );
-        if (updated.modifiedCount !== 1) throw new ApiError(422, "INSUFFICIENT_STOCK", "Adjustment would make warehouse stock negative");
+        if (updated.modifiedCount !== 1) throw new ApiError(422, "INSUFFICIENT_STOCK", "This would take the warehouse stock below zero. Check the current count and try a smaller number.");
       }
       await StockMovement.create([{ type: "ADJUSTMENT", productId: item.productId, repId: item.repId, quantity: item.quantity, performedBy: req.auth!.id, note: req.body.reason }], { session });
     }
+    return { adjusted: items.length };
   });
+  replayed(res, wasReplayed);
   res.json(envelope({ adjusted: items.length }));
 });

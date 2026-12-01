@@ -18,7 +18,7 @@ const productUpload = multer({
   limits: { fileSize: 2 * 1024 * 1024, files: 1, fields: 10 },
   fileFilter: (_req, file, callback) => {
     if (ALLOWED_IMAGE_TYPES.includes(file.mimetype)) return callback(null, true);
-    callback(new ApiError(400, "INVALID_IMAGE", "Upload a JPEG, PNG or WebP image"));
+    callback(new ApiError(400, "INVALID_IMAGE", "Please choose a photo in JPG, PNG or WebP format."));
   },
 });
 
@@ -50,19 +50,24 @@ function productFields(body: Record<string, unknown>, partial: boolean) {
     name: body.name,
     unitPrice: toNumber(body.unitPrice),
     lowStockThreshold: toNumber(body.lowStockThreshold),
+    ...(partial ? {} : { clientId: body.clientId }),
   }).filter(([, value]) => value !== undefined));
   return (partial ? updateProductSchema : productSchema).safeParse(candidate);
 }
 
 productsRouter.post("/", requireRole("admin"), productUpload.single("picture"), async (req, res) => {
   const parsed = productFields(req.body ?? {}, false);
-  if (!parsed.success) return sendError(res, 400, "VALIDATION_ERROR", parsed.error.issues[0]?.message ?? "Invalid product details");
+  if (!parsed.success) return sendError(res, 400, "VALIDATION_ERROR", parsed.error.issues[0]?.message ?? "Please check the product details and try again.");
+  // A product created offline may arrive twice; return the first copy.
+  const clientId = "clientId" in parsed.data ? parsed.data.clientId : undefined;
+  const replay = clientId ? await Product.findOne({ clientId }).lean() : null;
+  if (replay) return res.set("Idempotent-Replayed", "true").json(envelope(replay));
   if (await Product.exists({ name: parsed.data.name }).collation({ locale: "en", strength: 2 })) {
-    return sendError(res, 409, "PRODUCT_EXISTS", "A product with this name already exists");
+    return sendError(res, 409, "PRODUCT_EXISTS", "A product with this name already exists. Please use a different name.");
   }
   let image: { imageUrl?: string; imagePublicId?: string } = {};
   if (req.file) {
-    if (!env.cloudinaryConfigured()) return sendError(res, 503, "IMAGE_UPLOAD_DISABLED", "Image uploads are not configured");
+    if (!env.cloudinaryConfigured()) return sendError(res, 503, "IMAGE_UPLOAD_DISABLED", "Photo uploads are not available right now. Save without a photo and add it later.");
     const uploaded = await uploadImage(req.file.buffer);
     image = { imageUrl: uploaded.secure_url, imagePublicId: uploaded.public_id };
   }
@@ -87,31 +92,31 @@ productsRouter.get("/", async (req, res) => {
 
 productsRouter.get("/:id", async (req, res) => {
   const product = await Product.findOne({ _id: req.params.id, ...(req.auth!.role === "rep" ? { isActive: true } : {}) }).lean();
-  if (!product) return sendError(res, 404, "PRODUCT_NOT_FOUND", "Product not found");
+  if (!product) return sendError(res, 404, "PRODUCT_NOT_FOUND", "We couldn't find this product. Please refresh and try again.");
   res.json(envelope(product));
 });
 
 // Stock levels change only through /stock/* so every change has a movement record.
 productsRouter.patch("/:id", requireRole("admin"), productUpload.single("picture"), async (req, res) => {
   const unknownFields = Object.keys(req.body ?? {}).filter((key) => !["name", "unitPrice", "lowStockThreshold"].includes(key));
-  if (unknownFields.length) return sendError(res, 400, "VALIDATION_ERROR", `Unsupported field: ${unknownFields[0]}`);
+  if (unknownFields.length) return sendError(res, 400, "VALIDATION_ERROR", "Some of the details sent can't be changed here. Please refresh and try again.");
   const parsed = productFields(req.body ?? {}, true);
-  if (!parsed.success) return sendError(res, 400, "VALIDATION_ERROR", parsed.error.issues[0]?.message ?? "Invalid product details");
+  if (!parsed.success) return sendError(res, 400, "VALIDATION_ERROR", parsed.error.issues[0]?.message ?? "Please check the product details and try again.");
   const update: Record<string, unknown> = { ...parsed.data };
   if (req.file) {
-    if (!env.cloudinaryConfigured()) return sendError(res, 503, "IMAGE_UPLOAD_DISABLED", "Image uploads are not configured");
+    if (!env.cloudinaryConfigured()) return sendError(res, 503, "IMAGE_UPLOAD_DISABLED", "Photo uploads are not available right now. Save without a photo and add it later.");
     const uploaded = await uploadImage(req.file.buffer);
     update.imageUrl = uploaded.secure_url;
     update.imagePublicId = uploaded.public_id;
   }
   const previous = await Product.findByIdAndUpdate(req.params.id, { $set: update }, { runValidators: true });
-  if (!previous) return sendError(res, 404, "NOT_FOUND", "Product not found");
+  if (!previous) return sendError(res, 404, "NOT_FOUND", "We couldn't find this product. Please refresh and try again.");
   if (req.file && previous.imagePublicId) void cloudinary.uploader.destroy(previous.imagePublicId).catch(() => undefined);
   res.json(envelope(await Product.findById(req.params.id).lean()));
 });
 
 productsRouter.patch("/:id/status", requireRole("admin"), validateBody(statusSchema), async (req, res) => {
   const product = await Product.findByIdAndUpdate(req.params.id, { isActive: req.body.isActive }, { new: true });
-  if (!product) return sendError(res, 404, "NOT_FOUND", "Product not found");
+  if (!product) return sendError(res, 404, "NOT_FOUND", "We couldn't find this product. Please refresh and try again.");
   res.json(envelope(product));
 });

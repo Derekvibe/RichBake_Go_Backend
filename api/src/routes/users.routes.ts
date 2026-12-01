@@ -1,17 +1,17 @@
 import { Router } from "express";
 import bcrypt from "bcryptjs";
 import { createRepSchema, resetPasswordSchema, statusSchema, updateRepSchema } from "@richbake/shared";
-import { Counter, Customer, Order, RepStock, User } from "../models";
+import { Counter, Customer, Notification, Order, ReceiptBook, RepStock, StockMovement, User } from "../models";
 import { auth, requireRole } from "../middleware/auth.middleware";
 import { pushHooks } from "../services/push.service";
-import { generateTemporaryPassword, revokeSession } from "../services/token.service";
+import { generateTemporaryPassword, revokeAllSessions } from "../services/token.service";
 import { DAY_MS, lagosMidnightUtc, startOfLagosMonth, startOfLagosWeek } from "../utils/dates";
 import { envelope, listMeta, normalizePhone, queryString, searchPattern, sendError, sendList, validateBody } from "../utils/http";
 
 export const usersRouter = Router();
 usersRouter.use(auth, requireRole("admin"));
 
-const PUBLIC_FIELDS = "-passwordHash -refreshTokenHash -refreshTokenSessionId -pushTokens";
+const PUBLIC_FIELDS = "-passwordHash -refreshTokenHash -refreshTokenSessionId -refreshTokenVersion -sessions -pushTokens";
 
 async function nextRepCode() {
   const counter = await Counter.findOneAndUpdate({ key: "repCode" }, { $inc: { sequence: 1 } }, { new: true, upsert: true });
@@ -20,7 +20,7 @@ async function nextRepCode() {
 
 usersRouter.post("/", validateBody(createRepSchema), async (req, res) => {
   const phone = normalizePhone(req.body.phone);
-  if (await User.exists({ phone })) return sendError(res, 409, "PHONE_EXISTS", "Phone already exists");
+  if (await User.exists({ phone })) return sendError(res, 409, "PHONE_EXISTS", "Someone is already registered with this phone number. Please use a different number.");
   const repCode = await nextRepCode();
   const temporaryPassword = req.body.temporaryPassword || generateTemporaryPassword();
   const { temporaryPassword: _omit, ...profile } = req.body;
@@ -72,7 +72,7 @@ usersRouter.get("/", async (req, res) => {
 
 usersRouter.get("/:id", async (req, res) => {
   const user = await User.findOne({ _id: req.params.id, role: "rep" }).select(PUBLIC_FIELDS).lean();
-  if (!user) return sendError(res, 404, "NOT_FOUND", "Rep not found");
+  if (!user) return sendError(res, 404, "NOT_FOUND", "We couldn't find this sales rep. Please refresh and try again.");
   const completed = (from: Date) => ({ repId: user._id, status: "COMPLETED", placedAt: { $gte: from } });
   const revenue = (from: Date) => Order.aggregate([{ $match: completed(from) }, { $group: { _id: null, revenue: { $sum: "$total" }, orders: { $sum: 1 } } }]);
   const [stock, today, week, month, lastOrder, customerCount] = await Promise.all([
@@ -101,19 +101,19 @@ usersRouter.get("/:id", async (req, res) => {
 usersRouter.patch("/:id", validateBody(updateRepSchema), async (req, res) => {
   const update = { ...req.body, ...(req.body.phone ? { phone: normalizePhone(req.body.phone) } : {}) };
   if (update.phone && await User.exists({ phone: update.phone, _id: { $ne: req.params.id } })) {
-    return sendError(res, 409, "PHONE_EXISTS", "Phone already exists");
+    return sendError(res, 409, "PHONE_EXISTS", "Someone is already registered with this phone number. Please use a different number.");
   }
   const user = await User.findOneAndUpdate({ _id: req.params.id, role: "rep" }, { $set: update }, { new: true, runValidators: true }).select(PUBLIC_FIELDS);
-  if (!user) return sendError(res, 404, "NOT_FOUND", "Rep not found");
+  if (!user) return sendError(res, 404, "NOT_FOUND", "We couldn't find this sales rep. Please refresh and try again.");
   res.json(envelope(user));
 });
 
 usersRouter.patch("/:id/status", validateBody(statusSchema), async (req, res) => {
-  if (req.params.id === req.auth!.id) return sendError(res, 422, "CANNOT_DEACTIVATE_SELF", "You cannot deactivate your own account");
+  if (req.params.id === req.auth!.id) return sendError(res, 422, "CANNOT_DEACTIVATE_SELF", "You can't switch off your own account.");
   const user = await User.findOneAndUpdate({ _id: req.params.id, role: "rep" }, { isActive: req.body.isActive }, { new: true }).select(PUBLIC_FIELDS);
-  if (!user) return sendError(res, 404, "USER_NOT_FOUND", "Rep not found");
+  if (!user) return sendError(res, 404, "USER_NOT_FOUND", "We couldn't find this sales rep. Please refresh and try again.");
   if (!req.body.isActive) {
-    await revokeSession(user._id.toString());
+    await revokeAllSessions(user._id.toString());
     await Promise.allSettled([
       pushHooks.sendPush([user._id], { type: "ACCOUNT_ALERT", title: "Account deactivated", body: "Your account has been deactivated", data: { type: "ACCOUNT_ALERT", repId: user._id.toString() } }),
     ]);
@@ -124,11 +124,36 @@ usersRouter.patch("/:id/status", validateBody(statusSchema), async (req, res) =>
 usersRouter.post("/:id/reset-password", validateBody(resetPasswordSchema), async (req, res) => {
   const user = await User.findOneAndUpdate(
     { _id: req.params.id, role: "rep" },
-    { passwordHash: await bcrypt.hash(req.body.temporaryPassword, 12), mustChangePassword: true, $unset: { refreshTokenHash: 1, refreshTokenSessionId: 1 } },
+    { passwordHash: await bcrypt.hash(req.body.temporaryPassword, 12), mustChangePassword: true, sessions: [], $unset: { refreshTokenHash: 1, refreshTokenSessionId: 1 } },
   );
-  if (!user) return sendError(res, 404, "USER_NOT_FOUND", "Rep not found");
+  if (!user) return sendError(res, 404, "USER_NOT_FOUND", "We couldn't find this sales rep. Please refresh and try again.");
   await Promise.allSettled([
     pushHooks.sendPush([user._id], { type: "ACCOUNT_ALERT", title: "Password reset", body: "An administrator reset your password", data: { type: "ACCOUNT_ALERT", repId: user._id.toString() } }),
   ]);
   res.json(envelope({ reset: true }));
+});
+
+/**
+ * Permanently removes a rep who has no business records. Reps with orders, customers, stock
+ * movements or receipt books are kept so history stays complete; deactivate those instead.
+ */
+usersRouter.delete("/:id", async (req, res) => {
+  const rep = await User.findOne({ _id: req.params.id, role: "rep" }).select("_id").lean();
+  if (!rep) return sendError(res, 404, "USER_NOT_FOUND", "We couldn't find this sales rep. Please refresh and try again.");
+  const [orders, customers, movements, books, stock] = await Promise.all([
+    Order.exists({ repId: rep._id }),
+    Customer.exists({ repId: rep._id }),
+    StockMovement.exists({ repId: rep._id }),
+    ReceiptBook.exists({ repId: rep._id }),
+    RepStock.exists({ repId: rep._id, quantity: { $gt: 0 } }),
+  ]);
+  if (orders || customers || movements || books || stock) {
+    return sendError(res, 409, "REP_HAS_HISTORY", "This rep has sales, customers, stock or receipt book records. Deactivate the account instead so the history is kept.");
+  }
+  await Promise.all([
+    RepStock.deleteMany({ repId: rep._id }),
+    Notification.deleteMany({ userId: rep._id }),
+  ]);
+  await User.deleteOne({ _id: rep._id });
+  res.json(envelope({ deleted: true }));
 });

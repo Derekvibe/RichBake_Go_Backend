@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import { Customer, Product, RepStock, StockMovement, User, Counter, Order } from "./models";
+import { Customer, Product, RepStock, StockMovement, User, Counter, Order, IdempotencyKey } from "./models";
 
 export async function seedBase() {
   await Promise.all([
@@ -11,6 +11,7 @@ export async function seedBase() {
     RepStock.deleteMany({}),
     StockMovement.deleteMany({}),
     Counter.deleteMany({}),
+    IdempotencyKey.deleteMany({}),
   ]);
   await User.deleteMany({});
   const admin = await User.create({

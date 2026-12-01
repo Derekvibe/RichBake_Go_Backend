@@ -18,9 +18,9 @@ const withUsage = <T extends BookLike>(book: T) => ({
 
 receiptBooksRouter.post("/", requireRole("admin"), validateBody(createReceiptBookSchema), async (req, res) => {
   const { repId, startNo, endNo, prefix } = req.body;
-  if (!(await User.exists({ _id: repId, role: "rep", isActive: true }))) return sendError(res, 404, "USER_NOT_FOUND", "Active rep not found");
+  if (!(await User.exists({ _id: repId, role: "rep", isActive: true }))) return sendError(res, 404, "USER_NOT_FOUND", "We couldn't find this sales rep, or their account is switched off.");
   const overlap = await ReceiptBook.exists({ prefix, status: { $in: ["ACTIVE", "FULL"] }, startNo: { $lte: endNo }, endNo: { $gte: startNo } });
-  if (overlap) return sendError(res, 409, "RANGE_OVERLAP", "This range overlaps a receipt book that is already assigned");
+  if (overlap) return sendError(res, 409, "RANGE_OVERLAP", "Some of these receipt numbers are already in another receipt book. Please check the first and last numbers.");
   const book = await ReceiptBook.create({ repId, prefix, startNo, endNo, nextNo: startNo, assignedBy: req.auth!.id });
   res.status(201).json(envelope({ id: book._id, repId: book.repId, prefix: book.prefix, startNo, endNo, usedCount: 0, remaining: endNo - startNo + 1, status: book.status }));
 });
@@ -43,6 +43,6 @@ receiptBooksRouter.get("/me", requireRole("rep"), async (req, res) => {
 
 receiptBooksRouter.patch("/:id/void", requireRole("admin"), validateBody(voidReceiptBookSchema), async (req, res) => {
   const book = await ReceiptBook.findOneAndUpdate({ _id: req.params.id, status: "ACTIVE" }, { status: "VOIDED", voidReason: req.body.reason || "Voided by admin" }, { new: true });
-  if (!book) return sendError(res, 404, "NOT_FOUND", "Active receipt book not found");
+  if (!book) return sendError(res, 404, "NOT_FOUND", "We couldn't find this receipt book, or it is no longer in use.");
   res.json(envelope(book));
 });

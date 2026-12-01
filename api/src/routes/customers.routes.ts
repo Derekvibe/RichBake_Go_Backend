@@ -21,7 +21,7 @@ customersRouter.post("/", requireRole("rep"), validateBody(customerSchema), asyn
   }
   const phone = normalizePhone(req.body.phone);
   const duplicate = await Customer.findOne({ repId, phone });
-  if (duplicate) return sendError(res, 409, "CUSTOMER_PHONE_EXISTS", "A customer with this phone number already exists", [{ existingCustomerId: duplicate._id.toString() }]);
+  if (duplicate) return sendError(res, 409, "CUSTOMER_PHONE_EXISTS", "You already have a customer with this phone number. Please choose them from your customer list instead.", [{ existingCustomerId: duplicate._id.toString() }]);
   try {
     const customer = await Customer.create({ ...req.body, phone, repId });
     res.status(201).json(envelope(customer));
@@ -29,7 +29,7 @@ customersRouter.post("/", requireRole("rep"), validateBody(customerSchema), asyn
     if ((error as { code?: number }).code !== 11000) throw error;
     const replay = req.body.clientId ? await Customer.findOne({ repId, clientId: req.body.clientId }) : null;
     if (replay) return res.set("Idempotent-Replayed", "true").json(envelope(replay));
-    return sendError(res, 409, "CUSTOMER_PHONE_EXISTS", "A customer with this phone number already exists");
+    return sendError(res, 409, "CUSTOMER_PHONE_EXISTS", "You already have a customer with this phone number. Please choose them from your customer list instead.");
   }
 });
 
@@ -47,7 +47,7 @@ customersRouter.get("/", async (req, res) => {
 
 customersRouter.get("/:id", async (req, res) => {
   const customer = await Customer.findOne({ _id: req.params.id, ...(req.auth!.role === "rep" ? { repId: req.auth!.id } : {}) }).lean();
-  if (!customer) return sendError(res, 404, "NOT_FOUND", "Customer not found");
+  if (!customer) return sendError(res, 404, "NOT_FOUND", "We couldn't find this customer. Please refresh and try again.");
   const orders = await Order.find({ customerId: customer._id }).sort({ placedAt: -1 }).limit(10).lean();
   res.json(envelope({
     customer,
@@ -67,6 +67,6 @@ customersRouter.get("/:id", async (req, res) => {
 customersRouter.patch("/:id", requireRole("rep"), validateBody(updateCustomerSchema), async (req, res) => {
   const update = { ...req.body, ...(req.body.phone ? { phone: normalizePhone(req.body.phone) } : {}) };
   const customer = await Customer.findOneAndUpdate({ _id: req.params.id, repId: req.auth!.id }, { $set: update }, { new: true, runValidators: true });
-  if (!customer) return sendError(res, 404, "NOT_FOUND", "Customer not found");
+  if (!customer) return sendError(res, 404, "NOT_FOUND", "We couldn't find this customer. Please refresh and try again.");
   res.json(envelope(customer));
 });

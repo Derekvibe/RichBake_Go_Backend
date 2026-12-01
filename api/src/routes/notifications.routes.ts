@@ -53,6 +53,6 @@ notificationsRouter.patch("/preferences", validateBody(notificationPreferencesSc
 
 notificationsRouter.patch("/:id/read", async (req, res) => {
   const notification = await Notification.findOneAndUpdate({ _id: req.params.id, userId: req.auth!.id }, { $set: { readAt: new Date() } }, { new: true });
-  if (!notification) return sendError(res, 404, "NOT_FOUND", "Notification not found");
+  if (!notification) return sendError(res, 404, "NOT_FOUND", "This notification is no longer available.");
   res.json(envelope(notification));
 });

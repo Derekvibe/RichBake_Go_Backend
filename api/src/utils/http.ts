@@ -19,8 +19,8 @@ export function validateBody(schema: ZodType) {
     const result = schema.safeParse(req.body ?? {});
     if (!result.success) {
       const first = result.error.issues[0];
-      const field = first?.path.length ? `${first.path.join(".")}: ` : "";
-      return sendError(res, 400, "VALIDATION_ERROR", first ? `${field}${first.message}` : "Invalid request", result.error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })));
+      // Messages are written for staff, so the technical field path is kept in `details` only.
+      return sendError(res, 400, "VALIDATION_ERROR", first?.message ?? "Please check the details and try again.", result.error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })));
     }
     req.body = result.data;
     next();

@@ -19,6 +19,18 @@ export const User = mongoose.model("User", new Schema({
   isActive: { type: Boolean, default: true },
   mustChangePassword: { type: Boolean, default: true },
   pushTokens: { type: [String], default: [] },
+  /** One entry per signed-in device or browser; see services/token.service.ts. */
+  sessions: {
+    type: [new Schema({
+      sessionId: { type: String, required: true },
+      tokenHash: { type: String, required: true },
+      createdAt: { type: Date, required: true },
+      lastUsedAt: { type: Date, required: true },
+      expiresAt: { type: Date, required: true },
+    }, { _id: false })],
+    default: [],
+  },
+  // Single-session fields from before multi-session support; migrated on the next refresh.
   refreshTokenHash: String,
   refreshTokenVersion: { type: Number, default: 0 },
   refreshTokenSessionId: String,
@@ -26,6 +38,8 @@ export const User = mongoose.model("User", new Schema({
 }, timestamps));
 
 const productSchema = new Schema({
+  /** Device-generated id so a product created offline is not created twice when it syncs. */
+  clientId: String,
   name: { type: String, required: true },
   unitPrice: { type: Number, required: true, min: 0 },
   imageUrl: String,
@@ -35,6 +49,7 @@ const productSchema = new Schema({
   isActive: { type: Boolean, default: true },
 }, timestamps);
 productSchema.index({ name: 1 }, { unique: true, collation: { locale: "en", strength: 2 } });
+productSchema.index({ clientId: 1 }, { unique: true, partialFilterExpression: { clientId: { $exists: true } } });
 export const Product = mongoose.model("Product", productSchema);
 
 const repStockSchema = new Schema({
@@ -80,6 +95,7 @@ const orderSchema = new Schema({
   cancelReason: String,
   cancelledBy: Schema.Types.ObjectId,
   receiptNo: { type: String, required: true },
+  note: { type: String, maxlength: 500 },
 }, timestamps);
 orderSchema.index({ clientId: 1 }, { unique: true });
 orderSchema.index({ receiptNo: 1 }, { unique: true });
@@ -131,3 +147,16 @@ export const AlertState = mongoose.model("AlertState", new Schema({
   key: { type: String, required: true, unique: true },
   lastSentAt: { type: Date, required: true, default: Date.now },
 }, timestamps));
+
+/**
+ * Remembers the result of a request that carried a device-generated `clientId`, so an offline
+ * action that the app sends again (after a timeout or a dropped connection) is applied only once.
+ */
+const idempotencyKeySchema = new Schema({
+  key: { type: String, required: true, unique: true },
+  userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+  route: { type: String, required: true },
+  response: { type: Schema.Types.Mixed },
+  createdAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 90 },
+});
+export const IdempotencyKey = mongoose.model("IdempotencyKey", idempotencyKeySchema);

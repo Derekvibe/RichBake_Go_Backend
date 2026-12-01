@@ -7,12 +7,16 @@ import { env } from "../config/env";
 import { activeAdminIds, pushHooks } from "../services/push.service";
 import { DAY_MS, lagosDateCode, lagosHour } from "../utils/dates";
 import { envelope, listMeta, queryDate, queryString, searchPattern, sendError, sendList, validateBody } from "../utils/http";
+import { formatNaira } from "../utils/money";
 import { ApiError, runTx } from "../utils/transactions";
 
 export const ordersRouter = Router();
 ordersRouter.use(auth);
 
+// Orders taken offline sync later with their original time; the limit matches the 7-day sign-in.
 const BACKDATE_LIMIT_MS = 7 * DAY_MS;
+// Phone clocks drift; a slightly future time is treated as "now" rather than rejected.
+const CLOCK_SKEW_MS = 10 * 60_000;
 const REP_CANCEL_WINDOW_MS = DAY_MS;
 const RECEIPT_BOOK_LOW_AT = 10;
 
@@ -26,13 +30,13 @@ type AfterCommit = () => Promise<unknown>;
 /** Claims a paper receipt number from the rep's active book; returns follow-up alerts to send after commit. */
 async function claimPaperReceipt(repId: string, paperReceiptNo: string, session: ClientSession, afterCommit: AfterCommit[]) {
   const paperNo = Number(paperReceiptNo);
-  if (await Order.exists({ receiptNo: paperReceiptNo }).session(session)) throw new ApiError(422, "INVALID_RECEIPT_NUMBER", "This receipt number has already been used");
+  if (await Order.exists({ receiptNo: paperReceiptNo }).session(session)) throw new ApiError(422, "INVALID_RECEIPT_NUMBER", "This receipt number has already been used on another order. Please check the number on the paper receipt.");
   const book = await ReceiptBook.findOneAndUpdate(
     { repId, prefix: "", status: "ACTIVE", startNo: { $lte: paperNo }, endNo: { $gte: paperNo }, nextNo: { $lte: paperNo } },
     { $set: { nextNo: paperNo + 1 } },
     { new: false, session },
   );
-  if (!book) throw new ApiError(422, "NO_ACTIVE_RECEIPT_BOOK", "No active receipt book contains this number");
+  if (!book) throw new ApiError(422, "NO_ACTIVE_RECEIPT_BOOK", "This receipt number is not in any receipt book given to you. Check the number, or ask the admin to assign the receipt book.");
   const remainingBefore = book.endNo - book.nextNo + 1;
   const remaining = book.endNo - paperNo;
   if (remaining === 0) await ReceiptBook.updateOne({ _id: book._id }, { $set: { status: "FULL" } }, { session });
@@ -50,24 +54,26 @@ ordersRouter.post("/", requireRole("rep"), validateBody(createOrderSchema), asyn
   const repId = req.auth!.id;
   const existing = await Order.findOne({ clientId: req.body.clientId });
   if (existing) {
-    if (existing.repId.toString() !== repId) return sendError(res, 409, "DUPLICATE_CLIENT_ID", "This order id is already in use");
+    if (existing.repId.toString() !== repId) return sendError(res, 409, "DUPLICATE_CLIENT_ID", "This order clashes with another one and could not be saved. Please enter it again.");
     return res.set("Idempotent-Replayed", "true").json(envelope(existing));
   }
-  const placedAt = req.body.placedAt ? new Date(req.body.placedAt) : new Date();
+  let placedAt = req.body.placedAt ? new Date(req.body.placedAt) : new Date();
   const age = Date.now() - placedAt.getTime();
-  if (age < -60_000 || age > BACKDATE_LIMIT_MS) {
-    return sendError(res, 422, "VALIDATION_ERROR", "placedAt must be within the last 7 days and not in the future");
+  if (age < -CLOCK_SKEW_MS || age > BACKDATE_LIMIT_MS) {
+    return sendError(res, 422, "VALIDATION_ERROR", "This order is more than 7 days old, so it can no longer be saved. Please enter it again as a new order.");
   }
+  if (age < 0) placedAt = new Date();
 
   const afterCommit: AfterCommit[] = [];
   let order;
   try {
     order = await runTx(async (session) => {
       afterCommit.length = 0;
-      const customer = await Customer.findOne({ _id: req.body.customerId, repId }).session(session);
-      if (!customer) throw new ApiError(404, "CUSTOMER_NOT_FOUND", "Customer not found");
+      const customerFilter = req.body.customerClientId ? { clientId: req.body.customerClientId } : { _id: req.body.customerId };
+      const customer = await Customer.findOne({ ...customerFilter, repId }).session(session);
+      if (!customer) throw new ApiError(404, "CUSTOMER_NOT_FOUND", "We couldn't find this customer. Please refresh and try again.");
       const rep = await User.findById(repId).session(session);
-      if (!rep?.repCode) throw new ApiError(422, "REP_CODE_MISSING", "Your account has no rep code");
+      if (!rep?.repCode) throw new ApiError(422, "REP_CODE_MISSING", "Your account isn't fully set up yet. Please contact the admin.");
 
       const merged = new Map<string, number>();
       for (const line of req.body.items) merged.set(line.productId, (merged.get(line.productId) ?? 0) + line.quantity);
@@ -76,19 +82,19 @@ ordersRouter.post("/", requireRole("rep"), validateBody(createOrderSchema), asyn
       const short: Record<string, unknown>[] = [];
       for (const [productId, quantity] of merged) {
         const product = await Product.findById(productId).session(session);
-        if (!product) throw new ApiError(404, "PRODUCT_NOT_FOUND", "Product not found");
-        if (!product.isActive) throw new ApiError(422, "PRODUCT_INACTIVE", `${product.name} is no longer sold`);
+        if (!product) throw new ApiError(404, "PRODUCT_NOT_FOUND", "We couldn't find this product. Please refresh and try again.");
+        if (!product.isActive) throw new ApiError(422, "PRODUCT_INACTIVE", `${product.name} is no longer being sold. Please remove it from the order.`);
         products.set(productId, product);
         const available = (await RepStock.findOne({ repId, productId }).session(session))?.quantity ?? 0;
         if (available < quantity) short.push({ productId, name: product.name, requested: quantity, available });
       }
-      if (short.length) throw new ApiError(422, "INSUFFICIENT_STOCK", "Insufficient stock", short);
+      if (short.length) throw new ApiError(422, "INSUFFICIENT_STOCK", "You don't have enough stock for this order. Reduce the quantity or ask the admin for more stock.", short);
 
       const items = [];
       for (const [productId, quantity] of merged) {
         const product = products.get(productId)!;
         const stock = await RepStock.findOneAndUpdate({ repId, productId, quantity: { $gte: quantity } }, { $inc: { quantity: -quantity } }, { new: true, session });
-        if (!stock) throw new ApiError(422, "INSUFFICIENT_STOCK", "Insufficient stock");
+        if (!stock) throw new ApiError(422, "INSUFFICIENT_STOCK", "You don't have enough stock for this order. Reduce the quantity or ask the admin for more stock.");
         const before = stock.quantity + quantity;
         if (before > product.lowStockThreshold && stock.quantity <= product.lowStockThreshold) {
           afterCommit.push(() => pushHooks.sendPush([repId], { type: "LOW_STOCK", title: "Low stock", body: `${product.name}: ${stock.quantity} left`, data: { type: "LOW_STOCK", productId, repId } }));
@@ -109,6 +115,13 @@ ordersRouter.post("/", requireRole("rep"), validateBody(createOrderSchema), asyn
       }], { session });
       await StockMovement.insertMany(items.map((item) => ({ type: "SALE", productId: item.productId, repId, quantity: item.qty, orderId: created._id, performedBy: repId })), { session });
       await Customer.updateOne({ _id: customer._id }, { $inc: { orderCount: 1, totalSpent: total }, $max: { lastOrderAt: placedAt } }, { session });
+      // Admins who switched on "New orders" in their notification settings hear about every sale.
+      afterCommit.push(async () => pushHooks.sendPush(await activeAdminIds(), {
+        type: "NEW_ORDER",
+        title: "New order",
+        body: `${rep.name} (${rep.repCode}) sold ${formatNaira(total)} to ${customer.name}`,
+        data: { type: "NEW_ORDER", orderId: created._id.toString(), repId },
+      }));
       return created;
     });
   } catch (error) {
@@ -161,13 +174,13 @@ const scopedOrder = (req: Express.Request & { params: { id: string } }) => ({ _i
 
 ordersRouter.get("/:id", async (req, res) => {
   const order = await Order.findOne(scopedOrder(req)).populate("repId", "name repCode vehicleReg").populate("customerId", "name phone address").lean();
-  if (!order) return sendError(res, 404, "NOT_FOUND", "Order not found");
+  if (!order) return sendError(res, 404, "NOT_FOUND", "We couldn't find this order. Please refresh and try again.");
   res.json(envelope(order));
 });
 
 ordersRouter.get("/:id/receipt", async (req, res) => {
   const order = await Order.findOne(scopedOrder(req)).populate("repId", "name repCode vehicleReg").populate("customerId", "name phone address").lean();
-  if (!order) return sendError(res, 404, "NOT_FOUND", "Order not found");
+  if (!order) return sendError(res, 404, "NOT_FOUND", "We couldn't find this order. Please refresh and try again.");
   const rep = order.repId as unknown as { name?: string; repCode?: string; vehicleReg?: string } | null;
   const customer = order.customerId as unknown as { name?: string; phone?: string; address?: string } | null;
   res.json(envelope({
@@ -180,6 +193,7 @@ ordersRouter.get("/:id/receipt", async (req, res) => {
     customer: { name: customer?.name, phone: customer?.phone, address: customer?.address },
     items: order.items,
     total: order.total,
+    note: order.note,
     placedAt: order.placedAt,
     cancelledAt: order.cancelledAt,
     cancelReason: order.cancelReason,
@@ -196,11 +210,11 @@ ordersRouter.post("/:id/cancel", validateBody(cancelOrderSchema), async (req, re
     );
     if (!claimed) {
       const existing = await Order.findOne({ _id: req.params.id, ...(isAdmin ? {} : { repId: req.auth!.id }) }).session(session);
-      if (!existing) throw new ApiError(404, "ORDER_NOT_FOUND", "Order not found");
-      throw new ApiError(409, "ORDER_ALREADY_CANCELLED", "Order is already cancelled");
+      if (!existing) throw new ApiError(404, "ORDER_NOT_FOUND", "We couldn't find this order. Please refresh and try again.");
+      throw new ApiError(409, "ORDER_ALREADY_CANCELLED", "This order has already been cancelled.");
     }
     if (!isAdmin && Date.now() - claimed.placedAt.getTime() > REP_CANCEL_WINDOW_MS) {
-      throw new ApiError(422, "CANCEL_WINDOW_EXPIRED", "Orders can only be cancelled within 24 hours");
+      throw new ApiError(422, "CANCEL_WINDOW_EXPIRED", "This order is more than 24 hours old, so it can no longer be cancelled.");
     }
     for (const item of claimed.items) {
       await RepStock.updateOne({ repId: claimed.repId, productId: item.productId }, { $inc: { quantity: item.qty } }, { upsert: true, session });
